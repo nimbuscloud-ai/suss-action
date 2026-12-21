@@ -1,0 +1,418 @@
+name: suss behavior diff
+author: Nimbus Cloud AI LLC
+description: >
+  Comments on each pull request with what the change does to the
+  routes, tables and queues it touches, read by suss from the base and
+  the head commits.
+
+branding:
+  icon: git-pull-request
+  color: blue
+
+inputs:
+  extract:
+    description: >
+      The arguments to `suss extract`, after the command. Leave it
+      empty to read the packs from the project's `suss.json`, or the
+      ones `suss init` would pick when there is no file. Set it to
+      choose them yourself, for example `-p tsconfig.json -f hono -f
+      prisma` for a TypeScript project or `--dir src -f fastapi` for
+      Python.
+    required: false
+    default: ""
+  working-directory:
+    description: The directory to run `suss extract` in, relative to the repository root.
+    required: false
+    default: "."
+  version:
+    description: The version of `@suss/cli` to install.
+    required: false
+    default: latest
+  install:
+    description: >
+      A shell command that installs dependencies in the base checkout,
+      such as `npm ci` or `npm ci && npm run build`. When it is empty the
+      base checkout shares the head's `node_modules` directories.
+    required: false
+    default: ""
+  comment:
+    description: Whether to post the diff as a comment on the pull request.
+    required: false
+    default: "true"
+  findings:
+    description: >
+      Whether to add the findings the pull request introduced to the
+      comment, after the diff. They are what `suss check --since` reports
+      for the two summary files, narrowed with `--changed-files` to the
+      ones a changed file, a unit whose behavior moved or a changed
+      boundary is on. Errors and warnings print in full and info findings
+      are counted, as in `suss check`.
+    required: false
+    default: "false"
+  confidence:
+    description: >
+      Which findings the comment lists, as `suss check --confidence`
+      takes it. `high` leaves out the ones suss marked low confidence.
+      `low` keeps every finding, each low one with its reason.
+    required: false
+    default: "low"
+  artifact-name:
+    description: >
+      The name of the run artifact that keeps both summary files and the
+      diff. Give each use of the action in one workflow its own name.
+    required: false
+    default: suss-diff
+  cache:
+    description: >
+      Whether to keep suss's own per-file cache and the summaries of each
+      commit in the repository's actions cache between runs. On a push the
+      action reads the commit and saves its summaries, so a pull request
+      with that commit as its base does not read the base again.
+    required: false
+    default: "true"
+  token:
+    description: "The token used to post the comment. It needs the `pull-requests: write` permission."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  changed:
+    description: How many units changed behavior.
+    value: ${{ steps.diff.outputs.changed }}
+  diff:
+    description: The path of the rendered diff.
+    value: ${{ steps.diff.outputs.diff }}
+  before:
+    description: The path of the summaries read from the base commit.
+    value: ${{ steps.diff.outputs.before }}
+  after:
+    description: The path of the summaries read from the head commit.
+    value: ${{ steps.diff.outputs.after }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install suss
+      id: install
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        npm install --global --no-fund --no-audit "@suss/cli@$VERSION"
+        installed=$(npm ls --global --json @suss/cli | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).dependencies["@suss/cli"].version)')
+        echo "version=$installed" >> "$GITHUB_OUTPUT"
+
+    # Both caches are keyed on the installed version and on what is
+    # extracted, so a new release or a change to the packs starts over.
+    - name: Name the caches
+      id: keys
+      if: inputs.cache == 'true'
+      shell: bash
+      env:
+        VERSION: ${{ steps.install.outputs.version }}
+        EXTRACT: ${{ inputs.extract }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        subject=$(printf '%s|%s' "$EXTRACT" "$WORKING_DIRECTORY" | sha256sum | cut -c1-12)
+        echo "files=suss-files-$RUNNER_OS-$VERSION-$subject-" >> "$GITHUB_OUTPUT"
+        echo "summaries=suss-summaries-$VERSION-$subject-" >> "$GITHUB_OUTPUT"
+
+    # suss keeps a per-file cache next to the project it reads, so a
+    # file the pull request did not touch is not read again.
+    - name: Restore the per-file cache
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ inputs.working-directory }}/**/.suss/cache
+          !**/node_modules/**
+        key: ${{ steps.keys.outputs.files }}${{ github.sha }}
+        restore-keys: ${{ steps.keys.outputs.files }}
+
+    - name: Read the head
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        EXTRACT: ${{ inputs.extract }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/suss"
+        suss extract $EXTRACT -o "$RUNNER_TEMP/suss/after.json"
+
+    - name: Keep the per-file cache
+      if: inputs.cache == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ${{ inputs.working-directory }}/**/.suss/cache
+          !**/node_modules/**
+        key: ${{ steps.keys.outputs.files }}${{ github.sha }}
+
+    # On a push there is nothing to compare against. The summaries are
+    # saved under the commit, for the pull requests that branch from it.
+    - name: Keep the summaries of this commit
+      if: inputs.cache == 'true' && github.event_name != 'pull_request'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/suss/after.json
+        key: ${{ steps.keys.outputs.summaries }}${{ github.sha }}
+
+    - name: Look for the base already read
+      id: base
+      if: inputs.cache == 'true' && github.event_name == 'pull_request'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/suss/before.json
+        key: ${{ steps.keys.outputs.summaries }}${{ github.event.pull_request.base.sha }}
+
+    - name: Check out the base
+      if: github.event_name == 'pull_request' && steps.base.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        INSTALL: ${{ inputs.install }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        # The base is checked out under a directory with the same name
+        # as the workspace, so a summary reads the same from both sides.
+        base="$RUNNER_TEMP/suss/base/$(basename "$GITHUB_WORKSPACE")"
+        mkdir -p "$(dirname "$base")"
+        git fetch --no-tags --depth=1 origin "$BASE_SHA"
+        git worktree add --detach "$base" "$BASE_SHA"
+        echo "SUSS_BASE=$base" >> "$GITHUB_ENV"
+
+        if [ -n "$INSTALL" ]; then
+          (cd "$base/$WORKING_DIRECTORY" && sh -c "$INSTALL")
+          exit 0
+        fi
+
+        # Dependencies rarely change between the two commits, so the
+        # base reads the head's node_modules instead of installing its
+        # own. Pass `install` when they do change.
+        find . \( -type d -o -type l \) -name node_modules -prune -print | while read -r dir; do
+          target="$base/${dir#./}"
+          if [ ! -e "$target" ]; then
+            mkdir -p "$(dirname "$target")"
+            ln -s "$PWD/${dir#./}" "$target"
+          fi
+        done
+
+    - name: Read the base
+      if: github.event_name == 'pull_request' && steps.base.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        EXTRACT: ${{ inputs.extract }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        cd "$SUSS_BASE/$WORKING_DIRECTORY"
+        suss extract $EXTRACT -o "$RUNNER_TEMP/suss/before.json"
+
+    # A later push to the same pull request finds the base here.
+    - name: Keep the summaries of the base
+      if: inputs.cache == 'true' && github.event_name == 'pull_request' && steps.base.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/suss/before.json
+        key: ${{ steps.keys.outputs.summaries }}${{ github.event.pull_request.base.sha }}
+
+    # The files a pull request touched come last in the report and are
+    # marked, since the reviewer already has their diff.
+    - name: Name the files the pull request changed
+      if: github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/suss"
+        list="$RUNNER_TEMP/suss/changed-files.txt"
+        : > "$list"
+        if ! gh api --paginate "repos/$GH_REPO/pulls/$PR/files" --jq '.[].filename' > "$list.raw"; then
+          echo "::notice::Could not read the pull request's files. Every file is treated as untouched."
+          exit 0
+        fi
+        # The summaries say where a file is relative to the directory
+        # suss read, and the API says where it is in the repository.
+        prefix=""
+        if [ "$WORKING_DIRECTORY" != "." ]; then
+          prefix="${WORKING_DIRECTORY%/}/"
+        fi
+        sed "s#^$prefix##" "$list.raw" > "$list"
+
+    # Rendered before the diff, so the diff's budget can leave room for it.
+    - name: Check what the pull request introduced
+      if: inputs.findings == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP/suss"
+        if ! suss --help | grep -q -- "--base"; then
+          echo "::notice::suss $(suss --version) cannot narrow a check to one pull request, so the comment leaves findings out. Set version to a release whose suss --help lists check --base."
+          exit 0
+        fi
+
+        mkdir -p check/before check/after
+        cp before.json check/before/
+        cp after.json check/after/
+        touch changed-files.txt
+        # A release from before the filter has no --confidence to pass.
+        filter=()
+        if [ "$CONFIDENCE" = "high" ]; then
+          filter=(--confidence high)
+        fi
+        # Exit 1 means a new finding at error severity, which the comment
+        # reports. Anything higher means the check itself failed.
+        status=0
+        suss check --dir check/after --since check/before --changed-files changed-files.txt --allow-empty "${filter[@]}" > findings.txt || status=$?
+        if [ "$status" -gt 1 ]; then
+          echo "::warning::suss check exited $status, so the comment leaves findings out."
+          rm -f findings.txt
+          exit 0
+        fi
+
+        # The earlier folder is a path on the runner, which means nothing
+        # to a reader of the comment.
+        sed "s#$RUNNER_TEMP/suss/check/before#the base commit#" findings.txt > findings-comment.txt
+        limit=20000
+        if [ "$(wc -c < findings-comment.txt)" -gt "$limit" ]; then
+          head -c "$limit" findings-comment.txt > findings-comment.cut
+          printf '\n... cut here. Every finding is in findings.txt in the %s artifact of the run.\n' "$ARTIFACT" >> findings-comment.cut
+          mv findings-comment.cut findings-comment.txt
+        fi
+      env:
+        ARTIFACT: ${{ inputs.artifact-name }}
+        CONFIDENCE: ${{ inputs.confidence }}
+
+    - name: Diff
+      id: diff
+      if: github.event_name == 'pull_request'
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP/suss"
+
+        # The two flags below arrived after some releases the `version`
+        # input can ask for, so the installed CLI is asked first and an
+        # older one renders the diff the way it always did.
+        changed=()
+        budget=()
+        room=58000
+        if [ -s findings-comment.txt ]; then
+          room=$((room - $(wc -c < findings-comment.txt)))
+        fi
+        if suss --help | grep -q -- "--changed-files"; then
+          if [ -s changed-files.txt ]; then
+            changed=(--changed-files changed-files.txt)
+          fi
+          budget=(--budget "$room")
+        fi
+
+        suss inspect --diff before.json after.json "${changed[@]}" | tee diff.txt
+        # A comment stops at 65536 characters. Rendering it to that
+        # length counts what was left out, which cutting the text at the
+        # end cannot.
+        if [ ${#budget[@]} -gt 0 ]; then
+          suss inspect --diff before.json after.json "${changed[@]}" "${budget[@]}" > comment.txt
+        else
+          cp diff.txt comment.txt
+        fi
+        suss inspect --diff before.json after.json --json > diff.json
+        changed=$(node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync("diff.json","utf8")).changed))')
+        {
+          echo "changed=$changed"
+          echo "diff=$RUNNER_TEMP/suss/diff.txt"
+          echo "before=$RUNNER_TEMP/suss/before.json"
+          echo "after=$RUNNER_TEMP/suss/after.json"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Keep the summaries
+      if: github.event_name == 'pull_request'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: |
+          ${{ runner.temp }}/suss/before.json
+          ${{ runner.temp }}/suss/after.json
+          ${{ runner.temp }}/suss/diff.txt
+          ${{ runner.temp }}/suss/diff.json
+          ${{ runner.temp }}/suss/findings.txt
+        if-no-files-found: error
+        retention-days: 30
+
+    - name: Comment
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        CHANGED: ${{ steps.diff.outputs.changed }}
+        ARTIFACT: ${{ inputs.artifact-name }}
+      run: |
+        marker="<!-- suss-inspect-diff $ARTIFACT -->"
+        diff="$RUNNER_TEMP/suss/comment.txt"
+        findings="$RUNNER_TEMP/suss/findings-comment.txt"
+        body="$RUNNER_TEMP/suss/comment.md"
+
+        # The diff step already rendered to length. This cut is what
+        # catches a report that came out longer anyway, and the whole
+        # of it stays in the run's artifact either way.
+        limit=60000
+        if [ -s "$findings" ]; then
+          limit=$((limit - $(wc -c < "$findings")))
+        fi
+        if [ "$(wc -c < "$diff")" -gt "$limit" ]; then
+          head -c "$limit" "$diff" > "$diff.cut"
+          printf '\n... cut here. The whole diff is in the %s artifact of the run.\n' "$ARTIFACT" >> "$diff.cut"
+          diff="$diff.cut"
+        fi
+
+        # The report links come from the installed suss, which fills in
+        # only its own version and where it ran. A release from before
+        # `suss feedback` prints none, and the comment leaves the line out.
+        feedback=""
+        if reports=$(suss feedback --json 2>/dev/null); then
+          # shellcheck disable=SC2016 # the ${} belongs to node's template
+          feedback=$(printf '%s' "$reports" | node -e 'const r = JSON.parse(require("fs").readFileSync(0, "utf8")); process.stdout.write(`<sub>Is a finding here wrong? [Report it](${r["wrong-finding"].link}). Did suss miss a bug in this change? [Report that](${r["missed-bug"].link}). Each link fills in only the suss version and where it ran, and nothing is posted until you submit the form.</sub>`)' 2>/dev/null) || feedback=""
+        fi
+
+        if [ "$CHANGED" = "0" ]; then
+          heading="This pull request doesn't change any unit's behavior"
+        elif [ "$CHANGED" = "1" ]; then
+          heading="1 unit changes behavior in this pull request"
+        else
+          heading="$CHANGED units change behavior in this pull request"
+        fi
+
+        {
+          echo "$marker"
+          echo "### $heading"
+          echo
+          echo '```'
+          cat "$diff"
+          echo '```'
+          echo
+          if [ -s "$findings" ]; then
+            echo "### What \`suss check\` finds in this pull request"
+            echo
+            echo '```'
+            cat "$findings"
+            echo '```'
+            echo
+          fi
+          echo "<sub>Read by [suss](https://github.com/nimbuscloud-ai/suss) at ${HEAD_SHA:0:7}. The summaries it compared are the \`$ARTIFACT\` artifact of [the run]($RUN_URL); \`suss inspect after.json\` on them says where suss could not follow a call.</sub>"
+          if [ -n "$feedback" ]; then
+            echo
+            echo "$feedback"
+          fi
+        } > "$body"
+
+        existing=$(gh api --paginate "repos/$GH_REPO/issues/$PR/comments" \
+          --jq "[.[] | select(.body | startswith(\"$marker\"))] | first | .id // empty")
+
+        if [ -n "$existing" ]; then
+          gh api --method PATCH "repos/$GH_REPO/issues/comments/$existing" -F body=@"$body" > /dev/null
+        else
+          gh api --method POST "repos/$GH_REPO/issues/$PR/comments" -F body=@"$body" > /dev/null
+        fi
