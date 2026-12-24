@@ -24,14 +24,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - run: npm ci
       - uses: nimbuscloud-ai/suss-action@v0
 ```
 
 `npm ci` installs the project's dependencies so suss can resolve its types. Use the project's own install command in its place, or drop the step for a Python or Ruby project with nothing to install from npm. The `push` trigger is optional: with it, the action reads each commit on `main` ahead of the pull requests that branch from it (see [Caching](#caching)).
 
-`@v0` follows every release. `@v0.42.3` pins the action to one release, and a commit SHA pins it to code you have read.
+`@v0` follows every release. `@v0.42.4` pins the action to one release, and a commit SHA pins it to code you have read.
 
 The action reads the packs from the project's `suss.json`, which `npx @suss/cli init` writes. Without that file it picks the packs `init` would pick. Set `extract` to choose them yourself:
 
@@ -123,6 +123,8 @@ The first is suss's own per-file cache, the `.suss/cache` directory next to the 
 The second stores the summaries of each commit, and it is why the workflow above has a `push` trigger. On a push, the action reads the commit, saves its summaries under that commit, and stops, with no diff and no comment. A pull request whose base is that commit restores those summaries and skips the base checkout.
 
 Both caches are keyed on the installed version of `@suss/cli` and on `extract` and `working-directory`, so a new release or a change to the packs starts them again from empty. Set `cache: false` to read everything on every run.
+
+The job's log shows what a run reused. `Cache restored from key: suss-summaries-` means that the base came from the second cache. If `extract` contains `-f`, each read also prints how long it took, and its last line says what the first cache gave.
 
 ## Where this comes from
 
